@@ -5,7 +5,7 @@
 # name = "Git Sync"
 # description = "Sync user presets (printer, filament, process) through a git repo."
 # author = "Daniel Humpf"
-# version = "0.4.3"
+# version = "0.4.2"
 # ///
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Sync OrcaSlicer user presets through git. Pull on start, commit and push on save.
@@ -22,11 +22,11 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import orca
 
-VERSION = "0.4.3"
+VERSION = "0.4.2"
 PRESET_DIRS = ("filament", "process", "machine")
 TRACK_REF = "refs/ogs/remote"
 GIT_TIMEOUT = 60
@@ -34,23 +34,8 @@ DEBOUNCE_S = 2.0
 UNLOAD_WAIT_S = 90
 LOCK_POLL_S = 0.1
 
-# Only preset json is tracked. A .info holds per-account cloud ids, and a
-# lone .info reads to Orca as a cloud delete request.
-EXCLUDE = (
-    "\n".join(
-        ["/*"]
-        + [f"!/{d}/" for d in PRESET_DIRS]
-        + [f"/{d}/*" for d in PRESET_DIRS]
-        + [f"!/{d}/*.json" for d in PRESET_DIRS]
-    )
-    + "\n"
-)
-# A pull checks out only these paths, the rest of the remote tree stays in git.
-# The negation drops folders named like a preset and everything inside them.
-SPARSE = "".join(f"/{d}/*.json\n!/{d}/*/\n" for d in PRESET_DIRS)
 # Suffix for an edited leftover file moved out of git's way during a merge.
 ASIDE = ".ogs-aside"
-OWNED_ASIDES = "ogs-asides.json"
 
 # Fixed argv per call, so the host grants each one once. URL, branch and
 # identity live in the clone's config.worktree, text goes on stdin.
@@ -68,17 +53,12 @@ GIT_ARGS = {
     "merge": ["merge", "-q", "--no-edit", "--allow-unrelated-histories", "-X", "ours", TRACK_REF],
     "index": ["update-index", "-z", "--index-info"],
     "cat": ["cat-file", "--batch"],
-    "oids": ["cat-file", "--batch-check"],
-    # Reads "<oid> <path>" and prints the bytes git writes there. Its size header is the unconverted one.
-    "cat_worktree": ["cat-file", "--batch", "--filters"],
     "push": ["push", "-q", "origin"],
     "credential": ["credential", "approve"],
 }
 
 # Commit messages stay well under the 16 KB stdin cap of run().
 MSG_BYTES = 12288
-# Total time a resume spends reading back what git wrote.
-WRITTEN_SECONDS = 30
 LINE_BYTES = 1024
 
 # Redirects are not followed, so a token never goes to a host the user did not set.
@@ -107,6 +87,7 @@ DEFAULT_CONFIG = {
     "author_name": "",
     "author_email": "",
     "preset_folder": "",
+    "include_subdirs": False,
 }
 
 
@@ -143,53 +124,52 @@ def credential_helper(system=None, exists=os.path.exists):
     return "cache --timeout=2592000"
 
 
-def is_preset(path):
-    """Only `*.json` directly inside a preset dir is ever staged or written."""
+def is_preset(path, include_subdirs=False):
+    """Only preset JSON files are staged or written; subfolders are opt-in."""
     parts = path.split("/")
-    return len(parts) == 2 and parts[0] in PRESET_DIRS and parts[1].endswith(".json")
+    return (
+        len(parts) >= 2
+        and parts[0] in PRESET_DIRS
+        and parts[-1].endswith(".json")
+        and (include_subdirs or len(parts) == 2)
+        and all(part and part not in (".", "..") and not part.endswith(".json") for part in parts[1:-1])
+    )
+
+
+def exclude_patterns(include_subdirs=False):
+    """Ignore everything except preset JSON, optionally including nested folders."""
+    lines = ["/*"]
+    for directory in PRESET_DIRS:
+        lines.extend((f"!/{directory}/", f"/{directory}/*"))
+        if include_subdirs:
+            lines.extend(
+                (
+                    f"/{directory}/**/*",
+                    f"!/{directory}/**/",
+                    f"!/{directory}/**/*.json",
+                    f"/{directory}/**.json/",
+                )
+            )
+        lines.append(f"!/{directory}/*.json")
+    return "\n".join(lines) + "\n"
+
+
+def sparse_patterns(include_subdirs=False):
+    """Check out only preset JSON, optionally including nested folders."""
+    patterns = []
+    for directory in PRESET_DIRS:
+        patterns.append(f"/{directory}/*.json")
+        if include_subdirs:
+            patterns.append(f"/{directory}/**/*.json")
+        patterns.append(f"!/{directory}/*/")
+        if include_subdirs:
+            patterns.append(f"!/{directory}/**.json/")
+    return "\n".join(patterns) + "\n"
 
 
 def clip(text, limit):
     """At most `limit` UTF-8 bytes, cut on a character boundary."""
     return text.encode()[:limit].decode(errors="ignore")
-
-
-def same_text(a, b):
-    """Equal bytes, or equal once CRLF line ends read as LF. Orca and git on Windows may write CRLF."""
-    if a is None or b is None:
-        return a == b
-    return a == b or a.replace(b"\r\n", b"\n") == b.replace(b"\r\n", b"\n")
-
-
-def same_any(data, *others):
-    """True when data has the text of any other that is not None."""
-    return data is not None and any(o is not None and same_text(data, o) for o in others)
-
-
-def chunked(lines, limit=16384):
-    """Lists of lines whose newline-joined bytes stay within limit, the stdin cap of run()."""
-    chunk, size = [], 0
-    for line in lines:
-        n = len(line.encode()) + 1
-        if chunk and size + n > limit:
-            yield chunk
-            chunk, size = [], 0
-        chunk.append(line)
-        size += n
-    if chunk:
-        yield chunk
-
-
-def feed_pipe(fd, data):
-    """Write data to a pipe and close it. A reader that went away ends the write."""
-    try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view) :]
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
 
 
 def commit_message(title, lines):
@@ -393,7 +373,7 @@ class Syncer:
             self.run("init")
         self.write_config()
 
-    def run(self, name, stdin=None, check=True, timeout=GIT_TIMEOUT):
+    def run(self, name, stdin=None, check=True):
         # The host denies open() on a bare fd, which subprocess pipes use. Output goes to
         # files in plugin storage, stdin through a raw pipe so a token never hits disk.
         argv = git_argv(self.git, name)
@@ -405,12 +385,13 @@ class Syncer:
             io_dir.mkdir(parents=True, exist_ok=True)
             out_path, err_path = io_dir / "stdout", io_dir / "stderr"
             read_fd, write_fd = os.pipe()
-            # A Windows pipe holds about 4 KB, so a thread feeds stdin while git reads it.
-            feeder = threading.Thread(target=feed_pipe, args=(write_fd, data), daemon=True)
-            feeder.start()
             try:
+                os.write(write_fd, data)
+                os.close(write_fd)
+                write_fd = None
                 # A new session has no terminal, so git cannot stop on a password prompt.
                 cwd = str(self.git_dir if name == "init" else self.run_dir)
+                creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
                 with open(out_path, "wb") as out, open(err_path, "wb") as err:
                     code = subprocess.run(
                         argv,
@@ -418,7 +399,8 @@ class Syncer:
                         stdout=out,
                         stderr=err,
                         cwd=cwd,
-                        timeout=timeout,
+                        timeout=GIT_TIMEOUT,
+                        creationflags=creationflags,
                         start_new_session=True,
                     ).returncode
             except FileNotFoundError as e:
@@ -427,9 +409,9 @@ class Syncer:
                     raise
                 raise GitError(GIT_MISSING) from None
             finally:
-                # Closing the read end ends a feeder that git left unread.
                 os.close(read_fd)
-                feeder.join(5)
+                if write_fd is not None:
+                    os.close(write_fd)
             proc = subprocess.CompletedProcess(argv, code, out_path.read_bytes(), err_path.read_bytes())
         if proc.returncode != 0 and XCRUN_MISSING in proc.stderr:
             raise GitError(GIT_MISSING)
@@ -442,13 +424,26 @@ class Syncer:
             raise GitError(f"preset folder {self.work_tree} does not exist")
         self.prepare()
         self.hooks_dir.mkdir(parents=True, exist_ok=True)
+        include_subdirs = self.settings["include_subdirs"] is True
         exclude = self.git_dir / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
-        if not exclude.exists() or exclude.read_text() != EXCLUDE:
-            exclude.write_text(EXCLUDE)
+        exclude_text = exclude_patterns(include_subdirs)
+        if not exclude.exists() or exclude.read_text() != exclude_text:
+            exclude.write_text(exclude_text)
         sparse = self.git_dir / "info" / "sparse-checkout"
-        if not sparse.exists() or sparse.read_text() != SPARSE:
-            sparse.write_text(SPARSE)
+        sparse_text = sparse_patterns(include_subdirs)
+        if not sparse.exists() or sparse.read_text() != sparse_text:
+            sparse.write_text(sparse_text)
+
+    def safe_preset_path(self, path):
+        """Check that the preset target has no symlink or non-directory parent."""
+        target = self.work_tree / path
+        parent = self.work_tree
+        for part in Path(path).parts[:-1]:
+            parent /= part
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                return False
+        return not target.is_symlink()
 
     def has_head(self):
         return self.run("head", check=False).returncode == 0
@@ -459,9 +454,10 @@ class Syncer:
     def changes(self):
         """Preset paths with changes. Other files, links and folders are never staged."""
         found, self.skipped = [], []
-        for path in (e[3:] for e in self.status() if is_preset(e[3:])):
+        include_subdirs = self.settings["include_subdirs"] is True
+        for path in (e[3:] for e in self.status() if is_preset(e[3:], include_subdirs)):
             target = self.work_tree / path
-            if target.is_symlink() or (target.exists() and not target.is_file()):
+            if not self.safe_preset_path(path) or (target.exists() and not target.is_file()):
                 self.skipped.append(path)
             else:
                 found.append(path)
@@ -525,8 +521,15 @@ class Syncer:
 
     def blobs(self, names):
         """{name: content} for object names cat-file finds. Missing ones are left out."""
-        result = {}
-        for chunk in chunked(n for n in names if "\n" not in n):
+        names = [n for n in names if "\n" not in n]
+        result, chunks, size = {}, [[]], 0
+        for n in names:
+            if size + len(n.encode()) + 1 > 16384 and chunks[-1]:
+                chunks.append([])
+                size = 0
+            chunks[-1].append(n)
+            size += len(n.encode()) + 1
+        for chunk in filter(None, chunks):
             out = self.run("cat", stdin=("\n".join(chunk) + "\n").encode()).stdout
             pos = 0
             for name in chunk:
@@ -541,44 +544,6 @@ class Syncer:
                 pos = nl + 1 + size + 1
         return result
 
-    def written(self, paths):
-        """{path: bytes git writes for its index entry, line end conversion included}."""
-        paths = [p for p in paths if "\n" not in p]
-        if not paths:
-            return {}
-        deadline = time.monotonic() + WRITTEN_SECONDS
-        # A path git cannot read back counts as edited, so the file on disk stays.
-        failed = (GitError, OSError, subprocess.SubprocessError)
-        heads = []
-        try:
-            for chunk in chunked(f":{p}" for p in paths):
-                proc = self.run("oids", stdin=("\n".join(chunk) + "\n").encode(), timeout=self.left(deadline))
-                heads += proc.stdout.splitlines()
-        except failed:
-            return {}
-        result = {}
-        for path, head in zip(paths, heads, strict=False):
-            oid, _, kind = head.decode().partition(" ")
-            if not kind.startswith("blob ") or self.left(deadline) <= 0:
-                continue
-            try:
-                proc = self.run(
-                    "cat_worktree", stdin=f"{oid} {path}\n".encode(), check=False, timeout=self.left(deadline)
-                )
-            except failed:
-                continue
-            if proc.returncode == 0 and b"\n" in proc.stdout:
-                result[path] = proc.stdout[proc.stdout.index(b"\n") + 1 : -1]
-        return result
-
-    @staticmethod
-    def left(deadline):
-        return max(0.0, min(GIT_TIMEOUT, deadline - time.monotonic()))
-
-    def on_disk(self, rel):
-        target = self.work_tree / rel
-        return target.read_bytes() if target.is_file() and not target.is_symlink() else None
-
     def head_tree(self):
         out = self.run("cat", stdin=b"HEAD^{tree}\n").stdout
         return out.split(b" ")[0].decode()
@@ -586,46 +551,24 @@ class Syncer:
     def set_aside(self):
         """Move edited files git still tracks but no longer checks out, so a merge cannot stop on them."""
         for e in self.status():
-            if e[0] == " " and e[1] in "MT" and not is_preset(e[3:]):
+            if e[0] == " " and e[1] in "MT" and not is_preset(e[3:], self.settings["include_subdirs"] is True):
                 src = self.work_tree / e[3:]
                 dst = src.with_name(src.name + ASIDE)
                 if os.path.lexists(src) and not os.path.lexists(dst):
                     os.rename(src, dst)
 
     def put_back(self):
-        """Set-aside files go back where they were. A preset backup is touched only if Git Sync made it."""
-        owned, head = self.owned_asides(), None
+        """Every set-aside file goes back where it was, unless something is there now."""
         for root, _dirs, files in os.walk(self.work_tree):
             for name in files:
-                if not name.endswith(ASIDE):
-                    continue
-                aside = Path(root) / name
-                src = aside.with_name(name[: -len(ASIDE)])
-                rel = src.relative_to(self.work_tree).as_posix()
-                if is_preset(rel):
-                    if rel not in owned:
-                        continue
-                    head = self.has_head() if head is None else head
-                    if head:
-                        # The first checkout finished, so the backup could only undo a later delete.
-                        aside.unlink()
-                        continue
-                if not os.path.lexists(src):
-                    os.rename(aside, src)
-        if owned:
-            self.own_asides({p for p in owned if os.path.lexists(self.work_tree / (p + ASIDE))})
-
-    def owned_asides(self):
-        """Preset backups join_remote made, so put_back never acts on a file it did not create."""
-        try:
-            return set(json.loads((self.git_dir / OWNED_ASIDES).read_text(encoding="utf-8")))
-        except (OSError, ValueError, TypeError):
-            return set()
-
-    def own_asides(self, paths):
-        self.replace_text(self.git_dir / OWNED_ASIDES, json.dumps(sorted(paths)))
+                if name.endswith(ASIDE):
+                    src = Path(root) / name[: -len(ASIDE)]
+                    if not os.path.lexists(src):
+                        os.rename(Path(root) / name, src)
 
     def write(self, rel, data):
+        if not self.safe_preset_path(rel):
+            raise GitError(f"preset path contains a link or non-directory parent: {rel}")
         target = self.work_tree / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".ogs-tmp")
@@ -635,19 +578,15 @@ class Syncer:
     @staticmethod
     def has_copy(rel, fresh):
         """A copy of rel among the paths this merge added, not one an older merge committed."""
-        p = PurePosixPath(rel)
+        p = Path(rel)
         start, end = f"{p.stem} (git conflict ", f"){p.suffix}"
-        return any(
-            PurePosixPath(c).parent == p.parent and PurePosixPath(c).name.startswith(start) and c.endswith(end)
-            for c in fresh
-        )
+        return any(Path(c).parent == p.parent and Path(c).name.startswith(start) and c.endswith(end) for c in fresh)
 
     def write_copy(self, rel, data):
-        # Repo paths use / on every OS, so the copy matches what git lists.
-        p = PurePosixPath(rel)
+        p = Path(rel)
         stamp = datetime.datetime.now().strftime("%Y-%m-%d %H%M")
         new_rel = str(p.with_name(f"{p.stem} (git conflict {stamp}){p.suffix}"))
-        old, new = p.stem, PurePosixPath(new_rel).stem
+        old, new = p.stem, Path(new_rel).stem
         try:
             doc = json.loads(data)
             for key in ("name", "print_settings_id", "printer_settings_id"):
@@ -664,10 +603,27 @@ class Syncer:
 
     def snapshot(self):
         out = {}
+        include_subdirs = self.settings["include_subdirs"] is True
         for d in PRESET_DIRS:
-            for f in (self.work_tree / d).glob("*.json"):
-                if f.is_file() and not f.is_symlink():
-                    out[f"{d}/{f.name}"] = f.read_bytes()
+            root = self.work_tree / d
+            if root.is_symlink():
+                continue
+            for current, dirs, files in os.walk(root, followlinks=False):
+                current_path = Path(current)
+                if include_subdirs:
+                    dirs[:] = [name for name in dirs if not (current_path / name).is_symlink()]
+                else:
+                    dirs.clear()
+                for name in files:
+                    f = current_path / name
+                    rel = f.relative_to(self.work_tree).as_posix()
+                    if (
+                        is_preset(rel, include_subdirs)
+                        and self.safe_preset_path(rel)
+                        and f.is_file()
+                        and not f.is_symlink()
+                    ):
+                        out[rel] = f.read_bytes()
         return out
 
     def take_remote(self, found):
@@ -709,36 +665,22 @@ class Syncer:
         remote = self.blobs([f"{TRACK_REF}:{p}" for p in local])
         both = {p: remote[f"{TRACK_REF}:{p}"] for p in local if f"{TRACK_REF}:{p}" in remote}
         # The copy is on disk before the original goes, so a crash at any step loses nothing.
-        resolved, aside, owned = [], [], self.owned_asides()
+        resolved = []
         for p, theirs in sorted(both.items()):
-            src = self.work_tree / p
-            dst = src.with_name(src.name + ASIDE)
-            if p in owned and os.path.lexists(dst) and same_text(local[p], theirs):
-                # A stopped first sync left our backup, it still holds the local bytes.
-                src.unlink()
-                aside.append(p)
-            elif not same_text(local[p], theirs) or (local[p] != theirs and os.path.lexists(dst)):
-                # A file already at the backup path is not ours, so a copy keeps the local bytes.
+            if local[p] != theirs:
                 resolved.append((p, self.write_copy(p, local[p])))
-                src.unlink()
-            elif local[p] != theirs:
-                # Same text, other line ends: put_back restores it if the merge never lands.
-                self.own_asides(self.owned_asides() | {p})
-                os.rename(src, dst)
-                aside.append(p)
-            else:
-                src.unlink()
+            (self.work_tree / p).unlink()
         changed, _ = self.merge_remote()
-        for p in aside:
-            if (self.work_tree / (p + ASIDE)).exists():
-                (self.work_tree / (p + ASIDE)).unlink()
-        if aside:
-            self.own_asides(self.owned_asides() - set(aside))
-        return [p for p in changed if not same_text(local.get(p), both.get(p, b""))], resolved
+        return [p for p in changed if local.get(p) != both.get(p, b"")], resolved
 
     def finish_merge(self, found, resume):
         # Only regular preset files are written. Links, submodules and other paths go to take_remote.
-        presets = {p: s for p, s in found.items() if is_preset(p) and all(m.startswith("100") for m, _ in s.values())}
+        include_subdirs = self.settings["include_subdirs"] is True
+        presets = {
+            p: s
+            for p, s in found.items()
+            if is_preset(p, include_subdirs) and all(m.startswith("100") for m, _ in s.values())
+        }
         outside = {p: os.path.lexists(self.work_tree / p) for p in found if p not in presets}
         if not resume:
             # -X ours never leaves conflict markers in a preset file. Orca
@@ -750,28 +692,20 @@ class Syncer:
         if found:
             fresh = {e[3:] for e in self.status() if e[0] in "?A"} if resume else set()
             names = [oid for stages in presets.values() for _mode, oid in stages.values()]
-            data = self.blobs(sorted(names))
-            sides, disks = {}, {}
-            for path, stages in presets.items():
-                sides[path] = tuple(data.get(stages.get(n, (None, None))[1]) for n in (2, 3))
-                disks[path] = self.on_disk(path)
-            # Git's own bytes matter only for a file that matches neither side.
-            unsure = sorted(p for p, d in disks.items() if d is not None and not same_any(d, *sides[p]))
-            written = self.written(unsure) if resume else {}
-            for path in sorted(presets):
-                (ours, theirs), disk = sides[path], disks[path]
-                # A file saved while the merge was open differs from all the merge left behind. Git's
-                # own bytes compare exactly, the sides by text since git may convert their line ends.
-                edited = resume and disk is not None and disk != written.get(path) and not same_any(disk, ours, theirs)
-                # A save since the read above is an edit too, so the merge does not write over it.
-                now = self.on_disk(path)
-                if now is not None and now != disk:
-                    disk, edited = now, True
+            data = self.blobs(sorted(set(names) | ({f":{p}" for p in presets} if resume else set())))
+            for path, stages in sorted(presets.items()):
+                ours, theirs = (data.get(stages.get(n, (None, None))[1]) for n in (2, 3))
+                if not self.safe_preset_path(path):
+                    raise GitError(f"preset path contains a link or non-directory parent: {path}")
+                target = self.work_tree / path
+                disk = target.read_bytes() if target.is_file() and not target.is_symlink() else None
+                # A file saved while the merge was open differs from all the merge left behind.
+                edited = resume and disk is not None and disk not in (data.get(f":{path}"), ours, theirs)
                 keep = disk if edited else (ours if ours is not None else theirs)
                 if not edited and keep is not None:
                     self.write(path, keep)
                 if theirs is not None and (ours is not None or edited):
-                    if not same_any(keep, theirs) and not self.has_copy(path, fresh):
+                    if keep != theirs and not self.has_copy(path, fresh):
                         resolved.append((path, self.write_copy(path, theirs)))
                 else:
                     resolved.append((path, None))
@@ -922,7 +856,7 @@ CONFIG_UI = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 body { margin: 0; padding: 14px; }
 label { display: block; margin: 0 0 10px; }
 label span { display: block; margin-bottom: 3px; font-weight: 600; }
-input { width: 100%; box-sizing: border-box; padding: 5px; font: inherit; }
+input:not([type=checkbox]) { width: 100%; box-sizing: border-box; padding: 5px; font: inherit; }
 small { color: GrayText; }
 </style></head><body>
 <div id="f">
@@ -932,6 +866,8 @@ small { color: GrayText; }
 <label><span>Commit author name</span><input name="author_name" placeholder="OrcaSlicer"></label>
 <label><span>Commit author email</span><input name="author_email"></label>
 <label><span>Preset folder</span><input name="preset_folder" placeholder="auto"><small>Folder name under user/. Empty picks the one Orca loads.</small></label>
+<label><input name="include_subdirs" type="checkbox"> Include subdirectories</label>
+<small>Also sync JSON presets in subfolders under filament/, process/, and machine/.</small>
 <button type="button" id="save">Save</button> <small id="msg"></small>
 </div><script>
 // No form: Orca sandboxes this page without allow-forms, and WebView2 then never fires submit.
@@ -940,12 +876,15 @@ const fields = [...document.querySelectorAll('input[name]')];
 // Orca sends the stored config back only after a save that worked.
 let awaiting = false, timer = 0;
 orca.onConfig(cfg => {
-  for (const el of fields) el.value = cfg[el.name] || '';
+  for (const el of fields) {
+    if (el.type === 'checkbox') el.checked = cfg[el.name] === true;
+    else el.value = cfg[el.name] || '';
+  }
   if (awaiting) { awaiting = false; clearTimeout(timer); $('msg').textContent = 'Saved.'; }
 });
 function save() {
   const cfg = {};
-  for (const el of fields) cfg[el.name] = el.value.trim();
+  for (const el of fields) cfg[el.name] = el.type === 'checkbox' ? el.checked : el.value.trim();
   awaiting = true;
   clearTimeout(timer);
   $('msg').textContent = 'Saving';
